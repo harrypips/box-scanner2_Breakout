@@ -7,6 +7,7 @@ Pattern (left to right):
 4. 1 big bullish breakout candle closing above the box top.
 
 Scans all 4 timeframes automatically: 1h, 4h, 8h, and 1d.
+Looks back over the last 3 months (90 days by default, adjustable).
 """
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -41,10 +42,10 @@ def find_supply_breakout(
     bull_mult=1.8,
     bull_body_ratio=0.55,
     tol=0.05,
-    max_lookback_bars=30,
+    lookback_days=90,
 ):
     """
-    Detect:
+    Detect the most recent occurrence within the last `lookback_days` of:
       [1..4 small supply candles] -> [1 big bearish candle] ->
       [2..5 consolidation candles] -> [1 big bullish breakout candle]
     Returns the most recent matching setup or None.
@@ -56,10 +57,14 @@ def find_supply_breakout(
     o, h, l, c = (df[x].to_numpy() for x in ("open", "high", "low", "close"))
     n = len(df)
     avg_body = (df.close - df.open).abs().rolling(20).mean().shift(1).to_numpy()
+    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=lookback_days)
+    min_b_idx = 20 + min_supply + 1 + min_cons
 
-    # Check the most recent closed bars for the bullish breakout candle (b_idx)
-    start_b = max(20 + min_supply + 1 + min_cons, n - max_lookback_bars)
-    for b_idx in range(n - 1, start_b - 1, -1):
+    # Check closed bars from newest backward, stopping once older than lookback_days
+    for b_idx in range(n - 1, min_b_idx - 1, -1):
+        if df.index[b_idx] < cutoff:
+            break
+
         b_avg = avg_body[b_idx]
         if pd.isna(b_avg) or b_avg <= 0:
             continue
@@ -123,8 +128,10 @@ def find_supply_breakout(
                     continue
 
                 bars_ago = (n - 1) - b_idx
+                days_ago = round((pd.Timestamp.now(tz="UTC") - df.index[b_idx]).total_seconds() / 86400, 1)
                 return {
                     "status": "Fresh Breakout" if bars_ago == 0 else f"Breakout ({bars_ago} bar{'s' if bars_ago > 1 else ''} ago)",
+                    "days_ago": days_ago,
                     "supply_candles": sup_len,
                     "cons_candles": cons_len,
                     "box_high": round(box_top, 6),
@@ -165,21 +172,48 @@ def crypto_pairs(quote, min_volume):
     ]
 
 
-def crypto_candles(symbol, tf):
-    rows = get_json("klines", symbol=symbol, interval=tf, limit=300)
-    df = pd.DataFrame([r[:5] for r in rows], columns=["time", "open", "high", "low", "close"])
+def crypto_candles(symbol, tf, lookback_days=90):
+    """Fetch enough Binance klines to cover `lookback_days` plus indicator warmup."""
+    bar_ms = int(TF[tf].total_seconds() * 1000)
+    needed_bars = int((lookback_days * 86400 * 1000) / bar_ms) + 60
+    all_rows = []
+    end_time = None
+
+    while len(all_rows) < needed_bars:
+        batch_limit = min(1000, needed_bars - len(all_rows))
+        params = {"symbol": symbol, "interval": tf, "limit": batch_limit}
+        if end_time is not None:
+            params["endTime"] = end_time
+        rows = get_json("klines", **params)
+        if not rows:
+            break
+        all_rows = rows + all_rows
+        if len(rows) < batch_limit:
+            break
+        end_time = rows[0][0] - 1
+
+    if not all_rows:
+        return pd.DataFrame(columns=["open", "high", "low", "close"])
+
+    df = pd.DataFrame([r[:5] for r in all_rows], columns=["time", "open", "high", "low", "close"])
+    df = df.drop_duplicates(subset="time").sort_values("time")
     df.index = pd.to_datetime(df.pop("time"), unit="ms", utc=True)
     return df.astype(float)
 
 
-def forex_candles(pair, tf):
+def forex_candles(pair, tf, lookback_days=90):
     import yfinance as yf
 
-    period_map = {"1h": "60d", "4h": "120d", "8h": "240d", "1d": "2y"}
-    df = yf.Ticker(f"{pair}=X").history(
-        period=period_map[tf],
-        interval="1d" if tf == "1d" else "1h",
-    )
+    # Ensure enough 1h/1d history for 3-month lookback + 20-bar warmup
+    days_with_buffer = max(lookback_days + 35, 120)
+    if tf == "1d":
+        period = f"{max(lookback_days + 60, 365)}d"
+        interval = "1d"
+    else:
+        period = f"{min(days_with_buffer, 700)}d"
+        interval = "1h"
+
+    df = yf.Ticker(f"{pair}=X").history(period=period, interval=interval)
     if df.empty:
         raise ValueError("No data from Yahoo")
     df = df[["Open", "High", "Low", "Close"]].rename(columns=str.lower)
@@ -201,11 +235,12 @@ def scan_all_timeframes(symbols, loader, settings, progress):
     total_tasks = len(symbols) * len(timeframes)
     done = 0
     hits, errors = [], []
+    lookback_days = settings["lookback_days"]
 
     for tf in timeframes:
         def one(sym, _tf=tf):
             try:
-                df = loader(sym, _tf)
+                df = loader(sym, _tf, lookback_days=lookback_days)
                 df = df[df.index + TF[_tf] <= pd.Timestamp.now(tz="UTC")]  # closed candles only
                 hit = find_supply_breakout(df, **settings)
                 return sym, hit, None
@@ -233,14 +268,14 @@ def main():
         if market == "Crypto":
             quote = st.selectbox("Quote currency", ["USDT", "USDC", "BTC"])
             min_vol = st.number_input("Min 24h volume (quote)", min_value=0.0, value=0.0, step=100000.0)
+        lookback_days = st.slider("Lookback window (days)", 7, 180, 90, help="Default 90 days = last 3 months.")
         min_supply, max_supply = st.slider("Supply zone candles", 1, 6, (1, 4))
         min_cons, max_cons = st.slider("Consolidation candles", 2, 10, (2, 5))
         bear_mult = st.slider("Bearish candle body vs avg", 1.0, 5.0, 1.5, 0.1)
         bull_mult = st.slider("Bullish breakout body vs avg", 1.0, 5.0, 1.8, 0.1)
         bull_ratio = st.slider("Bullish breakout body / range", 0.3, 1.0, 0.55, 0.05)
         tol = st.slider("Box close tolerance (%)", 0, 20, 5) / 100
-        lookback = st.slider("Search last N closed candles for breakout", 1, 50, 10)
-        st.caption("Automatically scans all 4 timeframes: 1h, 4h, 8h, and 1d.")
+        st.caption(f"Automatically scans all 4 timeframes (1h, 4h, 8h, 1d) over the last {lookback_days} days.")
         go = st.button("Run scan", type="primary")
 
     if go:
@@ -253,7 +288,7 @@ def main():
             bull_mult=bull_mult,
             bull_body_ratio=bull_ratio,
             tol=tol,
-            max_lookback_bars=lookback,
+            lookback_days=lookback_days,
         )
         try:
             if market == "Crypto":
@@ -267,26 +302,30 @@ def main():
             st.warning("No pairs match your volume filter.")
             return
         hits, errors = scan_all_timeframes(symbols, loader, settings, st.progress(0.0))
-        st.session_state.supply_result = (market, len(symbols), hits, errors)
+        st.session_state.supply_result = (market, len(symbols), lookback_days, hits, errors)
 
     if "supply_result" not in st.session_state:
         st.info("Adjust parameters in the sidebar and click **Run scan**.")
         return
 
-    market, total, hits, errors = st.session_state.supply_result
-    st.subheader(f"{len(hits)} matches across 1h / 4h / 8h / 1d ({total} {market.lower()} pairs scanned)")
+    market, total, lb_days, hits, errors = st.session_state.supply_result
+    st.subheader(
+        f"{len(hits)} matches across 1h / 4h / 8h / 1d in last {lb_days} days "
+        f"({total} {market.lower()} pairs scanned)"
+    )
     if errors:
         with st.expander(f"{len(errors)} pair-timeframe scans failed"):
             st.write(errors[:50])
 
     if hits:
-        table = pd.DataFrame(hits).sort_values(["timeframe", "breakout_time"], ascending=[True, False])
+        table = pd.DataFrame(hits).sort_values(["breakout_time", "timeframe"], ascending=[False, True])
         prefix = "BINANCE:" if market == "Crypto" else "FX:"
         table["chart"] = "https://www.tradingview.com/chart/?symbol=" + prefix + table.pair
         cols = [
             "pair",
             "timeframe",
             "status",
+            "days_ago",
             "supply_candles",
             "cons_candles",
             "box_high",
@@ -307,11 +346,11 @@ def main():
         st.download_button(
             "Download CSV",
             table.to_csv(index=False).encode("utf-8"),
-            f"supply_breakout_{market.lower()}_1h_4h_8h_1d.csv",
+            f"supply_breakout_{market.lower()}_{lb_days}d_1h_4h_8h_1d.csv",
             mime="text/csv",
         )
     else:
-        st.info("No matching supply-zone breakouts found on 1h, 4h, 8h, or 1d.")
+        st.info(f"No matching supply-zone breakouts found in the last {lb_days} days.")
 
 
 if __name__ == "__main__":
